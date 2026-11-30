@@ -237,5 +237,43 @@ class CompletionTests(unittest.TestCase):
         target.write_text(json.dumps(document), encoding="utf-8")
         self.assertFalse(is_complete(plan, path=target))
 
+    def test_online_only_arch_component_is_executable_after_first_boot(self) -> None:
+        document = catalog()
+        document["components"].append({
+            "id": "component-nushell",
+            "kind": "component",
+            "name": {"en": "Nushell"},
+            "description": {"en": "Structured shell"},
+            "provider": "pacman",
+            "source": "arch",
+            "artifact": {"type": "package", "ids": ["nushell"]},
+            "license": {"spdx": "MIT", "requiresAcceptance": False},
+            "review": {"status": "reviewed"},
+            "availability": {
+                "status": "available",
+                "channel": "default",
+                "architectures": ["x86_64"],
+                "offlinePolicy": "online-only",
+            },
+            "sizeMiB": 210,
+        })
+        self.catalog_path.write_text(json.dumps(document), encoding="utf-8")
+        digest = hashlib.sha256(self.catalog_path.read_bytes()).hexdigest()
+        receipt = json.loads(self.receipt_path.read_text(encoding="utf-8"))
+        receipt["catalogSha256"] = digest
+        receipt["selectionDocument"]["catalogSha256"] = digest
+        receipt["selectedLeafIds"].append("component-nushell")
+        receipt["pendingItems"].append("component-nushell")
+        receipt["deferredItems"].append("component-nushell")
+        receipt["itemStatuses"].append(
+            {"id": "component-nushell", "status": "explicitly-deferred"}
+        )
+        receipt["selectionDocument"]["selectedLeafIds"].append("component-nushell")
+        self.receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        plan = load_completion_plan(self.catalog_path, self.receipt_path)
+        item = next(item for item in plan.items if item.id == "component-nushell")
+        self.assertTrue(item.executable)
+        self.assertIn("after first boot", item.reason)
+
 if __name__ == "__main__":
     unittest.main()
