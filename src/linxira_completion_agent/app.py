@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -21,6 +23,13 @@ from .state import read_state, write_state
 
 CATALOG_PATH = Path("/usr/share/linxira/catalog/catalog-v3.json")
 RECEIPT_PATH = Path("/var/lib/linxira/installer-selection.json")
+
+# Post-apply probes for components that have a user-visible executable.
+VERIFY_EXECUTABLES = {
+    "component-fish": "fish",
+    "component-nushell": "nu",
+    "component-zsh": "zsh",
+}
 
 
 def online() -> bool:
@@ -129,6 +138,45 @@ class CompletionWindow(QWidget):
 
     def completed(self, receipt: dict) -> None:
         statuses = {item.id: "succeeded" if item.executable else "deferred" for item in self.completion.items}
+        missing = [
+            item.id
+            for item in self.completion.items
+            if item.executable
+            and item.id in VERIFY_EXECUTABLES
+            and shutil.which(VERIFY_EXECUTABLES[item.id]) is None
+        ]
+        missing_packages = []
+        for item in self.completion.items:
+            if not item.executable or not item.packages:
+                continue
+            try:
+                check = subprocess.run(
+                    ["pacman", "-Q", *item.packages],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+            except OSError:
+                missing_packages.append(item.id)
+                continue
+            if check.returncode:
+                missing_packages.append(item.id)
+        if missing or missing_packages:
+            missing_all = sorted(set(missing) | set(missing_packages))
+            write_state(
+                self.completion,
+                "failed",
+                statuses,
+                message="Missing after apply: " + ", ".join(missing_all),
+            )
+            QMessageBox.warning(
+                self,
+                "Completion incomplete",
+                "The transaction finished, but these components are still missing: "
+                + ", ".join(missing_all),
+            )
+            self.close()
+            return
         final = "complete" if all(value == "succeeded" for value in statuses.values()) else "deferred"
         write_state(self.completion, final, statuses, message=f"Backend receipt {receipt.get('id', 'unknown')}")
         QMessageBox.information(self, "Linxira Completion", "Ready items were installed. Deferred providers were not executed.")
@@ -137,9 +185,18 @@ class CompletionWindow(QWidget):
     def failed(self, message: str) -> None:
         self.thread = None
         write_state(self.completion, "failed", {}, message=message)
+        log_dir = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "linxira/completion"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "last-error.log"
+        log_path.write_text(message + "\n", encoding="utf-8")
         self.defer_button.setEnabled(True)
         self.refresh()
-        QMessageBox.critical(self, "Completion failed", message)
+        QMessageBox.critical(
+            self,
+            "Completion failed",
+            "The reviewed transaction did not finish.\n\nDetails were saved to:\n"
+            + str(log_path),
+        )
 
 
 def main() -> int:
@@ -162,6 +219,7 @@ def main() -> int:
     if not completion.items:
         return 0
     app = QApplication(sys.argv)
+    app.setDesktopFileName("org.linxira.Completion")
     window = CompletionWindow(completion, CATALOG_PATH)
     window.show()
     return app.exec()

@@ -49,6 +49,7 @@ class CompletionItem:
     source_name: str
     source_trust: str
     size_mib: int
+    packages: tuple[str, ...]
     license_id: str
     requires_acceptance: bool
     repository_change: str
@@ -178,11 +179,13 @@ def load_completion_plan(catalog_path: Path, receipt_path: Path, *, locale: str 
         provider = leaf.get("provider") if isinstance(leaf.get("provider"), str) else "unknown"
         license_info = leaf.get("license") if isinstance(leaf.get("license"), dict) else {}
         availability = leaf.get("availability") if isinstance(leaf.get("availability"), dict) else {}
+        artifact = leaf.get("artifact") if isinstance(leaf.get("artifact"), dict) else {}
         review = leaf.get("review") if isinstance(leaf.get("review"), dict) else {}
         operation_dependencies = required_operations(leaf_id)
         requires_acceptance = license_info.get("requiresAcceptance") is True
         user_opt_in = source.get("userOptInRequired") is True
-        installer_eligible = (
+        offline_policy = availability.get("offlinePolicy", "included")
+        installable = (
             kind in {"application", "component"} and provider == "pacman" and source_id == "arch"
             and availability.get("status") == "available"
             and availability.get("channel") == "default"
@@ -191,6 +194,11 @@ def load_completion_plan(catalog_path: Path, receipt_path: Path, *, locale: str 
             and requires_acceptance is False
             and not operation_dependencies
         )
+        installer_eligible = installable and offline_policy == "included"
+        completion_eligible = installable and offline_policy in {
+            "online-only",
+            "defer-with-consent",
+        }
         if installer_eligible or kind == "desktop":
             raise CompletionError(
                 "installer deferred an item that must be handled before first boot: " + leaf_id
@@ -200,7 +208,9 @@ def load_completion_plan(catalog_path: Path, receipt_path: Path, *, locale: str 
             repository_change = "Enable Arch multilib"
         elif user_opt_in:
             repository_change = f"Enable {source_id} (provider not implemented)"
-        if operation_dependencies:
+        if completion_eligible:
+            reason = "Installs from the official Arch repository after first boot"
+        elif operation_dependencies:
             reason = "Deferred until the required reviewed system operation is implemented"
         elif kind in {"component", "operation"} and provider == "pacman" and source_id == "arch":
             reason = "Deferred until the required provider and review contract is implemented"
@@ -221,10 +231,14 @@ def load_completion_plan(catalog_path: Path, receipt_path: Path, *, locale: str 
             source_name=_localized(source.get("name"), locale) or str(source_id or "unknown"),
             source_trust=str(source.get("trust", "unknown")),
             size_mib=leaf.get("sizeMiB") if isinstance(leaf.get("sizeMiB"), int) else 0,
+            packages=tuple(
+                package for package in artifact.get("ids", [])
+                if isinstance(package, str) and package
+            ),
             license_id=str(license_info.get("spdx", "unknown")),
             requires_acceptance=requires_acceptance,
             repository_change=repository_change,
-            executable=False,
+            executable=completion_eligible,
             sensitive=requires_acceptance or user_opt_in or provider != "pacman" or leaf_id == "steam",
             reason=reason,
         ))
